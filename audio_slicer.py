@@ -99,8 +99,8 @@ class AudioSlicer:
             }
         }
 
-    RETURN_TYPES  = ("AUDIO", "BOOLEAN", "INT", "INT")
-    RETURN_NAMES  = ("AUDIO", "queue_trigger", "segment_index", "total_steps")
+    RETURN_TYPES  = ("AUDIO",)
+    RETURN_NAMES  = ("AUDIO",)
     FUNCTION      = "run"
     CATEGORY      = "audio"
     OUTPUT_NODE   = True   # 노드 자체 미리듣기 활성화
@@ -124,59 +124,49 @@ class AudioSlicer:
         else:
             current_skip = _load_skip()
 
-        # 혹시 이전 오디오보다 큰 skip 값이 남아있으면 리셋
+        # ── ② 모든 구간 완료 → 에러로 정지 (LoadImagesFromDir 방식) ──
         if current_skip >= total_dur:
-            current_skip = 0.0
-            _save_skip(0.0)
+            _save_skip(0.0)   # 다음번을 위해 리셋
+            raise StopIteration(
+                f"✅ AudioSlicer 완료! "
+                f"총 {total_steps}구간 ({total_dur:.1f}s) 모두 처리했습니다."
+            )
 
-        seg_index = int(round(current_skip / interval))     # 0-based
+        seg_index = int(current_skip / interval)             # 0-based
         seg_end   = min(current_skip + interval, total_dur)
 
-        # ── ② 오디오 자르기 ──────────────────────────────
+        # ── ③ 오디오 자르기 ──────────────────────────────
         skip_samples = int(current_skip * sample_rate)
-        trimmed = (
-            waveform[:, :, skip_samples:]
-            if skip_samples < total_samples
-            else torch.zeros(waveform.shape[0], waveform.shape[1], 1,
-                             dtype=waveform.dtype)
-        )
+        trimmed      = waveform[:, :, skip_samples:]
         result_audio = {"waveform": trimmed, "sample_rate": sample_rate}
         remaining    = trimmed.shape[-1] / sample_rate
 
-        # ── ③ 다음 큐 상태 저장 + 자동정지 판단 ─────────
-        next_skip = current_skip + interval
-        is_last   = next_skip >= total_dur
+        # ── ④ 다음 큐를 위해 카운터 저장 ────────────────
+        _save_skip(current_skip + interval)
 
-        if is_last:
-            _save_skip(0.0)          # 다음 큐부터 처음으로 리셋
-            queue_trigger = False    # → ImpactQueueTrigger 정지
-        else:
-            _save_skip(next_skip)
-            queue_trigger = True     # → 큐 계속 진행
-
-        # ── ④ 콘솔 로그 ──────────────────────────────────
-        status_str = "🛑 LAST → 큐 정지" if is_last else "▶ 계속"
+        # ── ⑤ 콘솔 로그 ──────────────────────────────────
+        is_last = (seg_index + 1) >= total_steps
         print(
             f"[AudioSlicer] "
             f"전체: {total_dur:.1f}s | "
             f"구간: {seg_index + 1}/{total_steps} | "
             f"{current_skip:.0f}s ~ {seg_end:.0f}s | "
-            f"남은: {remaining:.1f}s | {status_str}"
+            f"남은: {remaining:.1f}s"
+            + (" | 🛑 다음 큐에서 정지" if is_last else "")
         )
 
-        # ── ⑤ 노드 미리듣기 + UI 텍스트 ─────────────────
+        # ── ⑥ 노드 안 텍스트 표시 + 미리듣기 ────────────
         preview = _save_preview(trimmed, sample_rate)
         ui_text = (
-            f"{'🛑' if is_last else '🎵'}  "
+            f"{'🛑 LAST' if is_last else '🎵'}  "
             f"구간 {seg_index + 1} / {total_steps}  │  "
             f"{current_skip:.0f}s ~ {seg_end:.0f}s  │  "
-            f"남은: {remaining:.1f}s  │  "
-            f"{'STOP' if is_last else '▶ NEXT: ' + str(int(next_skip)) + 's'}"
+            f"남은: {remaining:.1f}s"
         )
 
         return {
             "ui": {"audio": preview, "text": [ui_text]},
-            "result": (result_audio, queue_trigger, seg_index, total_steps),
+            "result": (result_audio,),
         }
 
 
