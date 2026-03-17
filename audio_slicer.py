@@ -2,35 +2,75 @@ import torch
 import torchaudio
 import os
 import uuid
+import json
 import math
 import folder_paths
 
 
-def _save_preview(waveform, sample_rate, prefix="audio_slicer"):
+# ──────────────────────────────────────────────
+# 상태 파일 (ComfyUI temp 폴더에 저장)
+# ──────────────────────────────────────────────
+def _state_path():
+    return os.path.join(folder_paths.get_temp_directory(), "audio_slicer_state.json")
+
+
+def _load_skip() -> float:
+    try:
+        with open(_state_path(), "r") as f:
+            return float(json.load(f).get("current_skip", 0.0))
+    except Exception:
+        return 0.0
+
+
+def _save_skip(value: float):
+    try:
+        os.makedirs(folder_paths.get_temp_directory(), exist_ok=True)
+        with open(_state_path(), "w") as f:
+            json.dump({"current_skip": value}, f)
+    except Exception as e:
+        print(f"[AudioSlicer] 상태 저장 실패: {e}")
+
+
+def _save_preview(waveform, sample_rate):
     try:
         temp_dir = folder_paths.get_temp_directory()
         os.makedirs(temp_dir, exist_ok=True)
-        filename = f"{prefix}_{uuid.uuid4().hex[:8]}.flac"
-        filepath = os.path.join(temp_dir, filename)
-        torchaudio.save(filepath, waveform[0], sample_rate, format="flac")
+        filename = f"audio_slicer_{uuid.uuid4().hex[:8]}.flac"
+        torchaudio.save(
+            os.path.join(temp_dir, filename),
+            waveform[0], sample_rate, format="flac"
+        )
         return [{"filename": filename, "subfolder": "", "type": "temp"}]
     except Exception as e:
         print(f"[AudioSlicer] 미리듣기 저장 실패: {e}")
         return []
 
 
+# ──────────────────────────────────────────────
+# AudioSlicer 노드
+# ──────────────────────────────────────────────
 class AudioSlicer:
     """
-    AudioSlicer
-    ───────────
-    Seed Generator(increment 20) → skip_seconds 에 연결.
-    큐를 누를 때마다 Seed Generator가 20씩 올려주면
-    이 노드는 그 값만큼 앞을 잘라서 끝까지 출력.
+    AudioSlicer 🎵✂️
+    ─────────────────────────────────────────────────────────
+    외부 Seed Generator 없이 혼자서 동작.
 
-    출력:
-      AUDIO          - skip 이후 ~ 끝까지의 오디오
-      total_steps    - 전체 몇 번 큐를 돌려야 하는지
-                       (= Seed Generator 의 최대값으로 쓰면 됨)
+    ① 오디오를 연결하면 총 길이(초)를 자동 파악
+    ② 큐를 누를 때마다 내부 카운터가 interval 씩 증가
+    ③ 마지막 구간이 끝나면 queue_trigger = False 를 출력
+       → ImpactQueueTrigger 에 연결하면 큐 자동 정지
+
+    입력
+      audio     : 오디오
+      interval  : 한 구간 길이(초), 기본 20
+      reset     : ON → 카운터를 즉시 0으로 리셋
+
+    출력
+      AUDIO           : 현재 skip ~ 끝까지의 오디오
+      queue_trigger   : True(계속) / False(마지막→정지)
+                        ImpactQueueTrigger.trigger 에 연결
+      segment_index   : 현재 구간 번호 (0-based)
+      total_steps     : 전체 구간 수 (오디오 길이 / interval)
     """
 
     @classmethod
@@ -38,16 +78,6 @@ class AudioSlicer:
         return {
             "required": {
                 "audio": ("AUDIO",),
-                "skip_seconds": (
-                    "INT",
-                    {
-                        "default": 0,
-                        "min": 0,
-                        "max": 99999,
-                        "step": 1,
-                        "tooltip": "Seed Generator(increment 20)를 연결하세요.",
-                    },
-                ),
                 "interval": (
                     "INT",
                     {
@@ -55,64 +85,102 @@ class AudioSlicer:
                         "min": 1,
                         "max": 9999,
                         "step": 1,
-                        "tooltip": "한 구간의 길이(초). Seed Generator의 increment와 같은 값으로 맞추세요.",
+                        "tooltip": "한 구간 길이(초). 기본 20초.",
+                    },
+                ),
+                "reset": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "label_on":  "↺ 처음부터",
+                        "label_off": "▶ 계속 진행",
                     },
                 ),
             }
         }
 
-    RETURN_TYPES = ("AUDIO", "INT")
-    RETURN_NAMES = ("AUDIO", "total_steps")
-    FUNCTION = "run"
-    CATEGORY = "audio"
-    OUTPUT_NODE = True  # 노드 자체 미리듣기 활성화
+    RETURN_TYPES  = ("AUDIO", "BOOLEAN", "INT", "INT")
+    RETURN_NAMES  = ("AUDIO", "queue_trigger", "segment_index", "total_steps")
+    FUNCTION      = "run"
+    CATEGORY      = "audio"
+    OUTPUT_NODE   = True   # 노드 자체 미리듣기 활성화
 
-    def run(self, audio, skip_seconds: int, interval: int):
-        waveform = audio["waveform"]       # (batch, channels, samples)
-        sample_rate = audio["sample_rate"]
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        # 캐시 무시 → 매 큐마다 항상 재실행
+        return float("nan")
+
+    def run(self, audio, interval: int, reset: bool):
+        waveform      = audio["waveform"]          # (batch, ch, samples)
+        sample_rate   = audio["sample_rate"]
         total_samples = waveform.shape[-1]
-        total_duration = total_samples / sample_rate
+        total_dur     = total_samples / sample_rate          # 오디오 총 길이(초)
+        total_steps   = math.ceil(total_dur / interval)     # 전체 구간 수
 
-        # 전체 구간 수 (= Seed Generator 가 몇 번 돌아야 하는지)
-        total_steps = math.ceil(total_duration / interval)
-
-        # 자르기
-        skip_samples = int(skip_seconds * sample_rate)
-        if skip_samples >= total_samples:
-            trimmed = torch.zeros(
-                waveform.shape[0], waveform.shape[1], 1, dtype=waveform.dtype
-            )
+        # ── ① 카운터 읽기 ────────────────────────────────
+        if reset:
+            current_skip = 0.0
+            _save_skip(0.0)
         else:
-            trimmed = waveform[:, :, skip_samples:]
+            current_skip = _load_skip()
 
+        # 혹시 이전 오디오보다 큰 skip 값이 남아있으면 리셋
+        if current_skip >= total_dur:
+            current_skip = 0.0
+            _save_skip(0.0)
+
+        seg_index = int(round(current_skip / interval))     # 0-based
+        seg_end   = min(current_skip + interval, total_dur)
+
+        # ── ② 오디오 자르기 ──────────────────────────────
+        skip_samples = int(current_skip * sample_rate)
+        trimmed = (
+            waveform[:, :, skip_samples:]
+            if skip_samples < total_samples
+            else torch.zeros(waveform.shape[0], waveform.shape[1], 1,
+                             dtype=waveform.dtype)
+        )
         result_audio = {"waveform": trimmed, "sample_rate": sample_rate}
+        remaining    = trimmed.shape[-1] / sample_rate
 
-        # 현재 구간 정보
-        seg_index = skip_seconds // interval + 1
-        seg_end = min(skip_seconds + interval, total_duration)
-        remaining = trimmed.shape[-1] / sample_rate
+        # ── ③ 다음 큐 상태 저장 + 자동정지 판단 ─────────
+        next_skip = current_skip + interval
+        is_last   = next_skip >= total_dur
 
+        if is_last:
+            _save_skip(0.0)          # 다음 큐부터 처음으로 리셋
+            queue_trigger = False    # → ImpactQueueTrigger 정지
+        else:
+            _save_skip(next_skip)
+            queue_trigger = True     # → 큐 계속 진행
+
+        # ── ④ 콘솔 로그 ──────────────────────────────────
+        status_str = "🛑 LAST → 큐 정지" if is_last else "▶ 계속"
         print(
-            f"[AudioSlicer] 전체: {total_duration:.1f}s | "
-            f"구간: {seg_index}/{total_steps} | "
-            f"{skip_seconds}s ~ {seg_end:.0f}s | "
-            f"남은: {remaining:.1f}s"
+            f"[AudioSlicer] "
+            f"전체: {total_dur:.1f}s | "
+            f"구간: {seg_index + 1}/{total_steps} | "
+            f"{current_skip:.0f}s ~ {seg_end:.0f}s | "
+            f"남은: {remaining:.1f}s | {status_str}"
         )
 
-        # 미리듣기
+        # ── ⑤ 노드 미리듣기 + UI 텍스트 ─────────────────
         preview = _save_preview(trimmed, sample_rate)
         ui_text = (
-            f"🎵  구간 {seg_index} / {total_steps}  |  "
-            f"{skip_seconds}s ~ {seg_end:.0f}s  |  "
-            f"남은: {remaining:.1f}s  |  total_steps = {total_steps}"
+            f"{'🛑' if is_last else '🎵'}  "
+            f"구간 {seg_index + 1} / {total_steps}  │  "
+            f"{current_skip:.0f}s ~ {seg_end:.0f}s  │  "
+            f"남은: {remaining:.1f}s  │  "
+            f"{'STOP' if is_last else '▶ NEXT: ' + str(int(next_skip)) + 's'}"
         )
 
         return {
             "ui": {"audio": preview, "text": [ui_text]},
-            "result": (result_audio, total_steps),
+            "result": (result_audio, queue_trigger, seg_index, total_steps),
         }
 
 
+# ──────────────────────────────────────────────
 NODE_CLASS_MAPPINGS = {
     "AudioSlicer": AudioSlicer,
 }
