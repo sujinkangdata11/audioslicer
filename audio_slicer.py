@@ -52,25 +52,20 @@ def _save_preview(waveform, sample_rate):
 class AudioSlicer:
     """
     AudioSlicer 🎵✂️
-    ─────────────────────────────────────────────────────────
-    외부 Seed Generator 없이 혼자서 동작.
-
-    ① 오디오를 연결하면 총 길이(초)를 자동 파악
-    ② 큐를 누를 때마다 내부 카운터가 interval 씩 증가
-    ③ 마지막 구간이 끝나면 queue_trigger = False 를 출력
-       → ImpactQueueTrigger 에 연결하면 큐 자동 정지
 
     입력
-      audio     : 오디오
-      interval  : 한 구간 길이(초), 기본 20
-      reset     : ON → 카운터를 즉시 0으로 리셋
+      audio           : 오디오
+      interval        : 한 구간 길이(초), 기본 20
+      start_from_clip : 몇 번째 클립부터 시작할지
+                        1 = 첫번째 클립부터 (0초~)
+                        2 = 두번째 클립부터 (20초~)
+                        3 = 세번째 클립부터 (40초~) ...
 
     출력
-      AUDIO           : 현재 skip ~ 끝까지의 오디오
-      queue_trigger   : True(계속) / False(마지막→정지)
-                        ImpactQueueTrigger.trigger 에 연결
+      AUDIO           : 현재 구간 ~ 끝까지의 오디오
       segment_index   : 현재 구간 번호 (0-based)
-      total_steps     : 전체 구간 수 (오디오 길이 / interval)
+      total_steps     : 전체 구간 수
+      segment_info    : "3 / 12  (40s ~ 60s)" 형태 문자열
     """
 
     @classmethod
@@ -88,51 +83,57 @@ class AudioSlicer:
                         "tooltip": "한 구간 길이(초). 기본 20초.",
                     },
                 ),
-                "reset": (
-                    "BOOLEAN",
+                "start_from_clip": (
+                    "INT",
                     {
-                        "default": False,
-                        "label_on":  "↺ 처음부터",
-                        "label_off": "▶ 계속 진행",
+                        "default": 1,
+                        "min": 1,
+                        "max": 9999,
+                        "step": 1,
+                        "tooltip": "몇 번째 클립부터 시작. 1=처음부터, 2=두번째 클립부터, 3=세번째...",
                     },
                 ),
             }
         }
 
-    RETURN_TYPES  = ("AUDIO", "INT", "INT")
-    RETURN_NAMES  = ("AUDIO", "segment_index", "total_steps")
+    RETURN_TYPES  = ("AUDIO", "INT", "INT", "STRING")
+    RETURN_NAMES  = ("AUDIO", "segment_index", "total_steps", "segment_info")
     FUNCTION      = "run"
     CATEGORY      = "audio"
-    OUTPUT_NODE   = True   # 노드 자체 미리듣기 활성화
+    OUTPUT_NODE   = True
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
-        # 캐시 무시 → 매 큐마다 항상 재실행
         return float("nan")
 
-    def run(self, audio, interval: int, reset: bool):
-        waveform      = audio["waveform"]          # (batch, ch, samples)
+    def run(self, audio, interval: int, start_from_clip: int):
+        waveform      = audio["waveform"]
         sample_rate   = audio["sample_rate"]
         total_samples = waveform.shape[-1]
-        total_dur     = total_samples / sample_rate          # 오디오 총 길이(초)
-        total_steps   = math.ceil(total_dur / interval)     # 전체 구간 수
+        total_dur     = total_samples / sample_rate
+        total_steps   = math.ceil(total_dur / interval)
 
-        # ── ① 카운터 읽기 ────────────────────────────────
-        if reset:
-            current_skip = 0.0
-            _save_skip(0.0)
+        # ── ① start_from_clip 으로 시작점 계산 ──────────
+        # 예: start_from_clip=3, interval=20 → start_skip=40초
+        start_skip = float((start_from_clip - 1) * interval)
+        saved_skip = _load_skip()
+
+        # 저장된 값이 시작점보다 작으면 → 새 시작점으로 점프
+        if saved_skip < start_skip:
+            current_skip = start_skip
+            _save_skip(start_skip)
         else:
-            current_skip = _load_skip()
+            current_skip = saved_skip
 
-        # ── ② 모든 구간 완료 → 에러로 정지 (LoadImagesFromDir 방식) ──
+        # ── ② 모든 구간 완료 → 에러로 정지 ─────────────
         if current_skip >= total_dur:
-            _save_skip(0.0)   # 다음번을 위해 리셋
+            _save_skip(0.0)
             raise StopIteration(
                 f"✅ AudioSlicer 완료! "
                 f"총 {total_steps}구간 ({total_dur:.1f}s) 모두 처리했습니다."
             )
 
-        seg_index = int(current_skip / interval)             # 0-based
+        seg_index = int(current_skip / interval)
         seg_end   = min(current_skip + interval, total_dur)
 
         # ── ③ 오디오 자르기 ──────────────────────────────
@@ -155,7 +156,7 @@ class AudioSlicer:
             + (" | 🛑 다음 큐에서 정지" if is_last else "")
         )
 
-        # ── ⑥ 노드 안 텍스트 표시 + 미리듣기 ────────────
+        # ── ⑥ 노드 안 텍스트 + 미리듣기 ─────────────────
         preview = _save_preview(trimmed, sample_rate)
         ui_text = (
             f"{'🛑 LAST' if is_last else '🎵'}  "
@@ -163,10 +164,11 @@ class AudioSlicer:
             f"{current_skip:.0f}s ~ {seg_end:.0f}s  │  "
             f"남은: {remaining:.1f}s"
         )
+        segment_info = f"{seg_index + 1} / {total_steps}  ({current_skip:.0f}s ~ {seg_end:.0f}s)"
 
         return {
             "ui": {"audio": preview, "text": [ui_text]},
-            "result": (result_audio, seg_index, total_steps),
+            "result": (result_audio, seg_index, total_steps, segment_info),
         }
 
 
