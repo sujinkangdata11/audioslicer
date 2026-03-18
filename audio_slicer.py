@@ -99,8 +99,8 @@ class AudioSlicer:
             }
         }
 
-    RETURN_TYPES  = ("AUDIO",)
-    RETURN_NAMES  = ("AUDIO",)
+    RETURN_TYPES  = ("AUDIO", "INT", "INT")
+    RETURN_NAMES  = ("AUDIO", "segment_index", "total_steps")
     FUNCTION      = "run"
     CATEGORY      = "audio"
     OUTPUT_NODE   = True   # 노드 자체 미리듣기 활성화
@@ -166,7 +166,7 @@ class AudioSlicer:
 
         return {
             "ui": {"audio": preview, "text": [ui_text]},
-            "result": (result_audio,),
+            "result": (result_audio, seg_index, total_steps),
         }
 
 
